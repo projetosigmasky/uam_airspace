@@ -187,17 +187,26 @@ function initThreeJS() {
         ArrowRight: false
     };
 
-    // Keyboard controls for camera panning
+    // Keyboard controls for camera panning (not while typing in a form field; the page does not scroll with the arrows)
+    let panFast = false;
+    const isFormField = (el) => el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
     document.addEventListener('keydown', (e) => {
-        if (e.key in keyState) {
-            keyState[e.key] = true;
-        }
+        if (!(e.key in keyState) || isFormField(e.target)) return;
+        keyState[e.key] = true;
+        panFast = e.shiftKey;
+        e.preventDefault();
     });
 
     document.addEventListener('keyup', (e) => {
         if (e.key in keyState) {
             keyState[e.key] = false;
         }
+        if (e.key === 'Shift') panFast = false;
+    });
+
+    window.addEventListener('blur', () => {
+        for (const k of Object.keys(keyState)) keyState[k] = false;
+        panFast = false;
     });
 
     canvasElement.addEventListener('mousedown', (e) => {
@@ -250,12 +259,19 @@ function initThreeJS() {
     });
 
     // Animation loop
+    let lastFrameTime = performance.now();
     function animate() {
-        // Handle keyboard arrow key panning - moves camera and target together
+        const now = performance.now();
+        const dt = Math.min(0.25, (now - lastFrameTime) / 1000);   // seconds since the last frame, capped after a pause
+        lastFrameTime = now;
+
+        // Handle keyboard arrow key panning - moves camera and target together. The step is time-based (same speed at any
+        // frame rate) and proportional to the camera distance (same screen speed at any zoom): about half the distance per
+        // second, three times faster with Shift.
         const isArrowPressed = keyState.ArrowUp || keyState.ArrowDown || keyState.ArrowLeft || keyState.ArrowRight;
 
         if (!isDragging && isArrowPressed) {
-            const panSpeed = 100;
+            const panSpeed = cameraDistance * 0.5 * (panFast ? 3 : 1) * dt;
             const forward = new THREE.Vector3();
             const right = new THREE.Vector3();
 
@@ -303,6 +319,7 @@ function initThreeJS() {
         }
 
         camera.lookAt(cameraTarget);
+        if (labelGroup) labelGroup.visible = cameraDistance < LABEL_MAX_DISTANCE;
 
         requestAnimationFrame(animate);
         renderer.render(scene, camera);
@@ -341,6 +358,41 @@ function latLonToXYZ(lat, lon, alt = 0) {
 // Track renderScene calls for debugging
 let renderSceneCallCount = 0;
 
+// Route drawing in a few objects. A loaded network has thousands of corridor segments and waypoints; drawn as one object
+// each (one draw call each), they made the 3D view slow to render and to move with the arrows. The corridor boxes, their
+// outlines and the centerlines are merged into one object each, with per-vertex colours (every route keeps its colour),
+// and the waypoint markers are one instanced object. Labels are unreadable beyond LABEL_MAX_DISTANCE and are hidden there.
+const WAYPOINT_GEOMETRY = new THREE.SphereGeometry(20, 8, 6);
+const LABEL_MAX_DISTANCE = 15000;
+let labelGroup = null;
+
+// Concatenates non-indexed geometries (already in world coordinates) into one, with each part's colour on its vertices.
+function mergeColoredGeometries(parts, withNormals) {
+    let count = 0;
+    parts.forEach(p => { count += p.geometry.attributes.position.count; });
+    const position = new Float32Array(count * 3);
+    const color = new Float32Array(count * 3);
+    const normal = withNormals ? new Float32Array(count * 3) : null;
+    let offset = 0;
+    parts.forEach(({ geometry, color: c }) => {
+        const n = geometry.attributes.position.count;
+        position.set(geometry.attributes.position.array, offset * 3);
+        if (normal) normal.set(geometry.attributes.normal.array, offset * 3);
+        for (let k = 0; k < n; k++) {
+            color[(offset + k) * 3] = c.r;
+            color[(offset + k) * 3 + 1] = c.g;
+            color[(offset + k) * 3 + 2] = c.b;
+        }
+        offset += n;
+        geometry.dispose();
+    });
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(position, 3));
+    if (normal) merged.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
+    merged.setAttribute('color', new THREE.BufferAttribute(color, 3));
+    return merged;
+}
+
 function renderScene() {
     // Clear previous route objects - properly dispose geometries and materials
     const objectsToRemove = scene.children.filter(
@@ -348,19 +400,16 @@ function renderScene() {
     );
     objectsToRemove.forEach(obj => {
         scene.remove(obj);
-        // Dispose of geometry and material to prevent memory leaks
-        if (obj.geometry) obj.geometry.dispose();
-        if (obj.material) {
-            if (Array.isArray(obj.material)) {
-                obj.material.forEach(mat => {
+        // Dispose of geometry and material to prevent memory leaks (also inside the label group; shared geometries are kept)
+        obj.traverse(o => {
+            if (o.geometry && !o.isSprite && !o.userData.sharedGeometry) o.geometry.dispose();
+            if (o.material) {
+                (Array.isArray(o.material) ? o.material : [o.material]).forEach(mat => {
                     if (mat.map) mat.map.dispose();
                     mat.dispose();
                 });
-            } else {
-                if (obj.material.map) obj.material.map.dispose();
-                obj.material.dispose();
             }
-        }
+        });
     });
 
     // Render vertiports
@@ -407,8 +456,12 @@ function renderScene() {
     });
 
     // Render routes
+    const boxParts = [], edgeParts = [], linePositions = [], lineColors = [], markerPositions = [];
+    labelGroup = new THREE.Group();
+    labelGroup.userData.isRoute = true;
     state.routes.forEach(route => {
         if (!route.visible) return;
+        const routeColor = new THREE.Color(route.color);
 
         const points = route.waypoints.map((wp, idx) => {
             // Use the altitude from CSV, or 760m as default if not provided
@@ -417,15 +470,11 @@ function renderScene() {
             return new THREE.Vector3(pos.x, pos.y, pos.z);
         });
 
-        // Centerline
-        const lineGeometry = new THREE.BufferGeometry().setFromPoints(points);
-        const lineMaterial = new THREE.LineBasicMaterial({
-            color: route.color,
-            linewidth: 2
-        });
-        const line = new THREE.Line(lineGeometry, lineMaterial);
-        line.userData.isRoute = true;
-        scene.add(line);
+        // Centerline, as segments of the shared line object
+        for (let i = 0; i < points.length - 1; i++) {
+            linePositions.push(points[i].x, points[i].y, points[i].z, points[i + 1].x, points[i + 1].y, points[i + 1].z);
+            lineColors.push(routeColor.r, routeColor.g, routeColor.b, routeColor.r, routeColor.g, routeColor.b);
+        }
 
         // Corridor tubes
         for (let i = 0; i < points.length - 1; i++) {
@@ -445,58 +494,32 @@ function renderScene() {
             // Skip rendering if both dimensions are 0 or negative
             if (segmentWidth <= 0 || segmentHeight <= 0) continue;
 
-            const boxGeometry = new THREE.BoxGeometry(
-                segmentWidth,
-                segmentHeight,
-                length
-            );
-                const boxMaterial = new THREE.MeshLambertMaterial({
-                    color: route.color,
-                    transparent: true,
-                    opacity: state.solidVolumes ? 0.8 : 0.2,
-                    side: THREE.DoubleSide
-                });
-                const box = new THREE.Mesh(boxGeometry, boxMaterial);
-
-                box.position.copy(center);
-
-                // Properly align box along the path using lookAt-like rotation
-                const normalizedDir = direction.normalize();
-                const upVector = new THREE.Vector3(0, 1, 0);
-                if (Math.abs(normalizedDir.dot(upVector)) > 0.99) {
-                    upVector.set(0, 0, 1);
-                }
-                const rightVector = new THREE.Vector3().crossVectors(upVector, normalizedDir).normalize();
-                const trueUp = new THREE.Vector3().crossVectors(normalizedDir, rightVector);
-
-                const rotMatrix = new THREE.Matrix4();
-                rotMatrix.makeBasis(rightVector, trueUp, normalizedDir);
-                box.setRotationFromMatrix(rotMatrix);
-                box.userData.isRoute = true;
-                scene.add(box);
-
-                // Wireframe
-                const edges = new THREE.EdgesGeometry(boxGeometry);
-                const lineMat = new THREE.LineBasicMaterial({ color: route.color });
-                const wireframe = new THREE.LineSegments(edges, lineMat);
-                wireframe.position.copy(box.position);
-                wireframe.setRotationFromMatrix(rotMatrix);
-                wireframe.userData.isRoute = true;
-                scene.add(wireframe);
+            // Align the box along the path (lookAt-like basis) and bake that transform into its vertices
+            const normalizedDir = direction.normalize();
+            const upVector = new THREE.Vector3(0, 1, 0);
+            if (Math.abs(normalizedDir.dot(upVector)) > 0.99) {
+                upVector.set(0, 0, 1);
             }
+            const rightVector = new THREE.Vector3().crossVectors(upVector, normalizedDir).normalize();
+            const trueUp = new THREE.Vector3().crossVectors(normalizedDir, rightVector);
+            const matrix = new THREE.Matrix4().makeBasis(rightVector, trueUp, normalizedDir).setPosition(center);
 
-        // Waypoint markers - using points array like the working version
+            const boxGeometry = new THREE.BoxGeometry(segmentWidth, segmentHeight, length);
+            const edges = new THREE.EdgesGeometry(boxGeometry);   // wireframe
+            const box = boxGeometry.toNonIndexed();
+            boxGeometry.dispose();
+            box.applyMatrix4(matrix);
+            edges.applyMatrix4(matrix);
+            boxParts.push({ geometry: box, color: routeColor });
+            edgeParts.push({ geometry: edges, color: routeColor });
+        }
+
+        // Waypoint markers (one instanced object) and labels (in the label group)
         if (state.showNodes) {
             points.forEach((point, idx) => {
                 const wp = route.waypoints[idx];
                 if (!wp) return;
-
-                const sphereGeometry = new THREE.SphereGeometry(20, 16, 16);
-                const sphereMaterial = new THREE.MeshLambertMaterial({ color: 0xffff00 });
-                const sphere = new THREE.Mesh(sphereGeometry, sphereMaterial);
-                sphere.position.copy(point);
-                sphere.userData.isRoute = true;
-                scene.add(sphere);
+                markerPositions.push(point);
 
                 // Add waypoint name label (optional - BKP 4 doesn't have this, but keeping for UX)
                 const canvas = document.createElement('canvas');
@@ -519,10 +542,44 @@ function renderScene() {
                 sprite.position.copy(point);
                 sprite.position.y += 100;
                 sprite.scale.set(150, 40, 1);
-                sprite.userData.isRoute = true;
-                scene.add(sprite);
+                labelGroup.add(sprite);
             });
         }
-
     });
+
+    if (boxParts.length) {
+        const translucent = !state.solidVolumes;
+        const boxes = new THREE.Mesh(mergeColoredGeometries(boxParts, true), new THREE.MeshLambertMaterial({
+            vertexColors: true,
+            transparent: true,
+            opacity: state.solidVolumes ? 0.8 : 0.2,
+            side: THREE.DoubleSide,
+            depthWrite: !translucent   // translucent boxes blend in any order inside the merged object
+        }));
+        boxes.userData.isRoute = true;
+        scene.add(boxes);
+        const outlines = new THREE.LineSegments(mergeColoredGeometries(edgeParts, false), new THREE.LineBasicMaterial({ vertexColors: true }));
+        outlines.userData.isRoute = true;
+        scene.add(outlines);
+    }
+    if (linePositions.length) {
+        const lineGeometry = new THREE.BufferGeometry();
+        lineGeometry.setAttribute('position', new THREE.Float32BufferAttribute(linePositions, 3));
+        lineGeometry.setAttribute('color', new THREE.Float32BufferAttribute(lineColors, 3));
+        const lines = new THREE.LineSegments(lineGeometry, new THREE.LineBasicMaterial({ vertexColors: true, linewidth: 2 }));
+        lines.userData.isRoute = true;
+        scene.add(lines);
+    }
+    if (markerPositions.length) {
+        const markers = new THREE.InstancedMesh(WAYPOINT_GEOMETRY, new THREE.MeshLambertMaterial({ color: 0xffff00 }), markerPositions.length);
+        const m = new THREE.Matrix4();
+        markerPositions.forEach((p, k) => markers.setMatrixAt(k, m.makeTranslation(p.x, p.y, p.z)));
+        markers.instanceMatrix.needsUpdate = true;
+        markers.frustumCulled = false;   // the instances spread over the whole network
+        markers.userData.isRoute = true;
+        markers.userData.sharedGeometry = true;
+        scene.add(markers);
+    }
+    labelGroup.visible = cameraDistance < LABEL_MAX_DISTANCE;
+    scene.add(labelGroup);
 }
